@@ -1,0 +1,3 @@
+weight=4
+topic=Application Observability and Maintenance
+title=Logs de Pod com vários containers (-c, --previous)

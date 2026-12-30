@@ -1,0 +1,34 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: report-t5c
+  namespace: terra
+spec:
+  jobTemplate:
+    metadata:
+      name: report-t5c
+    spec:
+      completions: 3
+      parallelism: 2
+      backoffLimit: 3
+      activeDeadlineSeconds: 30
+      template:
+        metadata: {}
+        spec:
+          securityContext:
+            runAsUser: 3000
+            runAsNonRoot: true
+          containers:
+          - command:
+            - sh
+            - -c
+            - echo ckad-68zeo2o6; sleep 2
+            image: busybox:1
+            name: worker-qb5
+            resources: {}
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+          restartPolicy: OnFailure
+  schedule: '*/10 * * * *'
+status: {}

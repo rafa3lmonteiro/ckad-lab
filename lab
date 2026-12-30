@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# CKAD home lab - simulador local estilo Killer Shell
+set -uo pipefail
+
+LAB_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+STATE_DIR="$LAB_ROOT/state"
+EXAM_DIR="/opt/course/exam"
+PASS_MARK=66
+export LAB_ROOT KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
+mkdir -p "$STATE_DIR"
+
+B=$'\033[1m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; C=$'\033[36m'; N=$'\033[0m'
+
+die() { echo "${R}$*${N}" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+${B}Uso:${N} ./lab <comando> [args]
+
+  list                         lista as questões (tema e peso)
+  start <qNN>                  limpa, prepara e mostra o enunciado
+  task <qNN>                   mostra de novo o enunciado da questão ativa
+  check <qNN>                  corrige a questão
+  solution <qNN>               mostra a solução comentada
+  reset <qNN>                  apaga os recursos da questão
+  reset-all                    apaga os recursos de todas as questões
+  exam [--count N] [--minutes M] [--topic TXT]
+                               simulado: sorteia, prepara, cronometra e corrige
+  timer                        retoma o cronômetro do simulado em andamento
+  grade                        corrige o simulado em andamento (nota ponderada)
+  history                      notas dos simulados anteriores
+
+  <qNN> aceita q7, 7, q07 ou o nome completo do diretório.
+EOF
+}
+
+# ------------------------------------------------------------------ questões
+all_qdirs() { find "$LAB_ROOT/questions" -mindepth 1 -maxdepth 1 -type d -name 'q[0-9]*' | sort; }
+
+resolve() { # qualquer formato -> caminho do diretório
+  local a=${1:-} n d
+  [ -z "$a" ] && die "Informe a questão (ex.: q01)."
+  a=${a##*/}
+  n=${a#q}; n=${n%%-*}
+  [[ $n =~ ^[0-9]+$ ]] || die "Questão inválida: $1"
+  n=$(printf '%02d' $((10#$n)))
+  d=$(find "$LAB_ROOT/questions" -mindepth 1 -maxdepth 1 -type d -name "q$n-*" | head -1)
+  [ -n "$d" ] || die "Questão q$n não existe. Veja ./lab list"
+  echo "$d"
+}
+
+meta() { # meta <qdir> <chave>
+  sed -n "s/^$2=//p" "$1/meta" | head -1
+}
+
+set_env() { # exporta variáveis para setup/check
+  QDIR=$1
+  local base; base=$(basename "$QDIR")
+  QID=${base%%-*}
+  NN=${QID#q}
+  STATE_FILE="$STATE_DIR/$QID.env"
+  COURSE="/opt/course/$NN"
+  export QDIR QID NN STATE_FILE COURSE
+}
+
+render() { # render <arquivo> -> stdout, substituindo só as variáveis do estado
+  local vars=""
+  if [ -f "$STATE_FILE" ]; then
+    vars=$(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/$\1/p' "$STATE_FILE" | tr '\n' ' ')
+    # shellcheck disable=SC1090
+    ( set -a; . "$STATE_FILE"; envsubst "$vars" <"$1" )
+  else
+    cat "$1"
+  fi
+}
+
+do_reset() { # do_reset <qdir> [quiet]
+  set_env "$1"
+  if [ -x "$QDIR/reset.sh" ] || [ -f "$QDIR/reset.sh" ]; then
+    bash "$QDIR/reset.sh" >/dev/null 2>&1 || true
+  fi
+  kubectl delete ns -l "ckad-lab/question=$QID" --wait=false >/dev/null 2>&1
+  kubectl delete pv,clusterrole,clusterrolebinding,ingressclass,storageclass \
+    -l "ckad-lab/question=$QID" --wait=false >/dev/null 2>&1
+  rm -rf "$COURSE" "$STATE_DIR/$QID.env" "$STATE_DIR/$QID.task.md"
+  [ "${2:-}" = quiet ] || echo "${G}$QID: recursos apagados.${N}"
+}
+
+wait_ns_gone() { # espera namespaces da questão sumirem (evita conflito no start)
+  for _ in $(seq 1 60); do
+    [ -z "$(kubectl get ns -l "ckad-lab/question=$QID" -o name 2>/dev/null)" ] && return 0
+    sleep 2
+  done
+}
+
+do_setup() { # do_setup <qdir> -> 0/1
+  set_env "$1"
+  do_reset "$QDIR" quiet
+  wait_ns_gone
+  mkdir -p "$COURSE"
+  : >"$STATE_FILE"
+  if ! bash "$QDIR/setup.sh" >"$STATE_DIR/$QID.setup.log" 2>&1; then
+    echo "${R}Falha no setup de $QID. Log: $STATE_DIR/$QID.setup.log${N}" >&2
+    tail -5 "$STATE_DIR/$QID.setup.log" >&2
+    return 1
+  fi
+  render "$QDIR/task.md" >"$STATE_DIR/$QID.task.md"
+}
+
+show_task() {
+  set_env "$1"
+  [ -f "$STATE_DIR/$QID.task.md" ] || die "$QID não está ativa. Rode ./lab start $QID"
+  local w t; w=$(meta "$QDIR" weight); t=$(meta "$QDIR" topic)
+  echo "${C}──────────────────────────────────────────────────────────────${N}"
+  echo "${B}$QID${N}  |  peso ${w}%  |  $t"
+  echo "${C}──────────────────────────────────────────────────────────────${N}"
+  cat "$STATE_DIR/$QID.task.md"
+  echo
+}
+
+run_check() { # run_check <qdir> -> imprime saída, retorna "p t" no fd 3
+  set_env "$1"
+  [ -f "$STATE_FILE" ] || { echo "  ${Y}questão não iniciada${N}"; echo "0 1" >&3; return; }
+  local out
+  out=$(bash "$QDIR/check.sh" 2>&1)
+  echo "$out" | grep -v '^SCORE '
+  local s; s=$(echo "$out" | sed -n 's/^SCORE \([0-9]*\)\/\([0-9]*\)$/\1 \2/p' | tail -1)
+  echo "${s:-0 1}" >&3
+}
+
+# ------------------------------------------------------------------ comandos
+cmd_list() {
+  printf "${B}%-5s %-5s %-52s %s${N}\n" "ID" "PESO" "TEMA" "TÍTULO"
+  for d in $(all_qdirs); do
+    set_env "$d"
+    local mark=" "
+    [ -f "$STATE_DIR/$QID.task.md" ] && mark="${G}*${N}"
+    printf "%-5s %-5s %-52s %s %s\n" "$QID" "$(meta "$d" weight)%" "$(meta "$d" topic)" "$(meta "$d" title)" "$mark"
+  done
+  echo "(* = questão ativa)"
+}
+
+cmd_start() {
+  local d; d=$(resolve "${1:-}")
+  set_env "$d"
+  echo "Preparando $QID..."
+  do_setup "$d" || exit 1
+  show_task "$d"
+  echo "${Y}Quando terminar: ./lab check $QID${N}"
+}
+
+cmd_check() {
+  local d; d=$(resolve "${1:-}")
+  set_env "$d"
+  echo "${B}Correção de $QID${N} ($(meta "$d" title))"
+  local s
+  { s=$(run_check "$d" 3>&1 1>&4); } 4>&1
+  local p=${s% *} t=${s#* }
+  local pct=$(( t > 0 ? 100 * p / t : 0 ))
+  local col=$R; [ "$p" -eq "$t" ] && col=$G
+  echo "${col}${B}Resultado: $p/$t critérios ($pct%)${N}"
+}
+
+cmd_solution() {
+  local d; d=$(resolve "${1:-}")
+  set_env "$d"
+  render "$d/solution.md" | { if command -v batcat >/dev/null; then batcat -l md -p; else cat; fi; }
+}
+
+cmd_reset() { local d; d=$(resolve "${1:-}"); do_reset "$d"; }
+
+cmd_reset_all() {
+  for d in $(all_qdirs); do do_reset "$d" quiet; done
+  rm -rf "$EXAM_DIR" "$STATE_DIR/exam.env"
+  echo "${G}Todas as questões foram limpas.${N}"
+}
+
+# ------------------------------------------------------------------ simulado
+notify() {
+  printf '\a'
+  command -v notify-send >/dev/null && notify-send -u critical "CKAD lab" "$1" 2>/dev/null || true
+}
+
+cmd_exam() {
+  local count=15 minutes=110 topic=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --count) count=$2; shift 2 ;;
+      --minutes) minutes=$2; shift 2 ;;
+      --topic) topic=$2; shift 2 ;;
+      *) die "Opção desconhecida: $1" ;;
+    esac
+  done
+  local pool=()
+  for d in $(all_qdirs); do
+    if [ -n "$topic" ] && ! meta "$d" topic | grep -qi "$topic"; then continue; fi
+    pool+=("$d")
+  done
+  [ ${#pool[@]} -gt 0 ] || die "Nenhuma questão encontrada."
+  mapfile -t chosen < <(printf '%s\n' "${pool[@]}" | shuf | head -n "$count" | sort)
+
+  echo "${B}Preparando simulado: ${#chosen[@]} questões, $minutes minutos.${N}"
+  cmd_reset_all >/dev/null
+  mkdir -p "$EXAM_DIR"
+  local qs="" i=0 f="$EXAM_DIR/questions.md"
+  : >"$f"
+  for d in "${chosen[@]}"; do
+    i=$((i+1)); set_env "$d"
+    printf '  [%2d/%d] %s %s... ' "$i" "${#chosen[@]}" "$QID" "$(meta "$d" title)"
+    if do_setup "$d"; then echo "${G}ok${N}"; else echo "${R}falhou${N}"; fi
+    qs="$qs $QID"
+    {
+      echo "## Question $i  ($QID, weight $(meta "$d" weight)%)"
+      echo
+      cat "$STATE_DIR/$QID.task.md"
+      echo
+      echo "---"
+      echo
+    } >>"$f"
+  done
+  local end=$(( $(date +%s) + minutes * 60 ))
+  printf 'EXAM_QUESTIONS=%q\nEXAM_END=%s\nEXAM_MINUTES=%s\nEXAM_START=%s\n' \
+    "${qs# }" "$end" "$minutes" "$(date +%s)" >"$STATE_DIR/exam.env"
+
+  cat "$f"
+  echo "${B}Enunciados também em: $f${N}  (abra no VS Code: code $f)"
+  echo
+  read -r -p "Pressione Enter para iniciar o cronômetro..." _
+  # reinicia o relógio a partir de agora
+  end=$(( $(date +%s) + minutes * 60 ))
+  sed -i "s/^EXAM_END=.*/EXAM_END=$end/; s/^EXAM_START=.*/EXAM_START=$(date +%s)/" "$STATE_DIR/exam.env"
+  cmd_timer
+}
+
+cmd_timer() {
+  [ -f "$STATE_DIR/exam.env" ] || die "Nenhum simulado em andamento. Rode ./lab exam"
+  # shellcheck disable=SC1091
+  . "$STATE_DIR/exam.env"
+  local warned30=0 warned15=0 warned5=0 left line
+  echo "Cronômetro rodando. Trabalhe em outro terminal."
+  echo "Digite ${B}fim${N} + Enter para encerrar e corrigir antes da hora."
+  while :; do
+    left=$(( EXAM_END - $(date +%s) ))
+    [ $left -le 0 ] && { echo; notify "Tempo esgotado!"; echo "${R}${B}Tempo esgotado!${N}"; break; }
+    if [ $left -le 1800 ] && [ $warned30 -eq 0 ]; then warned30=1; [ $left -gt 1740 ] && { echo; notify "Faltam 30 minutos"; echo "${Y}>>> Faltam 30 minutos${N}"; }; fi
+    if [ $left -le 900 ] && [ $warned15 -eq 0 ]; then warned15=1; [ $left -gt 840 ] && { echo; notify "Faltam 15 minutos"; echo "${Y}>>> Faltam 15 minutos${N}"; }; fi
+    if [ $left -le 300 ] && [ $warned5 -eq 0 ]; then warned5=1; [ $left -gt 240 ] && { echo; notify "Faltam 5 minutos"; echo "${R}>>> Faltam 5 minutos${N}"; }; fi
+    printf '\r  ⏱  %02d:%02d:%02d restantes   ' $((left/3600)) $((left%3600/60)) $((left%60))
+    if read -r -t 1 line; then
+      if [ "$line" = fim ]; then
+        read -r -p $'\nEncerrar o simulado agora? [s/N] ' line
+        [[ $line =~ ^[sSyY] ]] && break
+      fi
+    fi
+  done
+  echo
+  cmd_grade
+}
+
+cmd_grade() {
+  [ -f "$STATE_DIR/exam.env" ] || die "Nenhum simulado em andamento."
+  # shellcheck disable=SC1091
+  . "$STATE_DIR/exam.env"
+  local total_w=0 got=0 i=0 report="" d s p t w line
+  echo "${B}Corrigindo...${N}"
+  for q in $EXAM_QUESTIONS; do
+    i=$((i+1)); d=$(resolve "$q"); set_env "$d"
+    w=$(meta "$d" weight)
+    echo
+    echo "${B}Question $i ($QID, peso $w%) — $(meta "$d" title)${N}"
+    { s=$(run_check "$d" 3>&1 1>&4); } 4>&1
+    p=${s% *}; t=${s#* }
+    total_w=$((total_w + w))
+    # pontos em centésimos
+    got=$(( got + w * 100 * p / t ))
+    line=$(printf '%2d  %-4s  %-42s  %2d/%-2d  peso %2d%%' "$i" "$QID" "$(meta "$d" title | cut -c1-42)" "$p" "$t" "$w")
+    report="$report$line"$'\n'
+  done
+  local pct=$(( got / total_w ))
+  local used=$(( ( $(date +%s) - EXAM_START ) / 60 ))
+  echo
+  echo "${C}═════════════════════════ RESULTADO ═════════════════════════${N}"
+  printf '%s' "$report"
+  echo "${C}─────────────────────────────────────────────────────────────${N}"
+  if [ $pct -ge $PASS_MARK ]; then
+    echo "${G}${B}NOTA: $pct%  —  APROVADO (mínimo $PASS_MARK%)${N}"
+  else
+    echo "${R}${B}NOTA: $pct%  —  REPROVADO (mínimo $PASS_MARK%)${N}"
+  fi
+  echo "Tempo usado: ${used} min de $EXAM_MINUTES"
+  printf '%s  %3d%%  %2d questões  %3d/%d min  %s\n' "$(date '+%F %H:%M')" "$pct" "$i" "$used" "$EXAM_MINUTES" "$EXAM_QUESTIONS" >>"$STATE_DIR/history.log"
+  { echo "Nota: $pct%"; printf '%s' "$report"; } >"$EXAM_DIR/result-$(date +%F-%H%M).txt" 2>/dev/null || true
+}
+
+# selftest: start -> check (deve falhar) -> solve.sh -> check (deve dar 100%) -> reset
+cmd_selftest() {
+  local targets=() d ok=0 bad=0
+  if [ $# -gt 0 ]; then for a in "$@"; do targets+=("$(resolve "$a")"); done
+  else mapfile -t targets < <(all_qdirs); fi
+  for d in "${targets[@]}"; do
+    set_env "$d"
+    [ -f "$d/solve.sh" ] || { echo "$QID: sem solve.sh, pulando"; continue; }
+    printf '%s %-42s ' "$QID" "$(meta "$d" title)"
+    if ! do_setup "$d"; then bad=$((bad+1)); continue; fi
+    local s0 s1 log="$STATE_DIR/$QID.selftest.log"
+    s0=$(run_check "$d" 3>&1 >/dev/null)
+    if ! bash "$d/solve.sh" >"$log" 2>&1; then echo "${R}solve.sh falhou ($log)${N}"; bad=$((bad+1)); continue; fi
+    s1=$(run_check "$d" 3>&1 >>"$log")
+    if [ "${s1% *}" = "${s1#* }" ] && [ "${s0% *}" != "${s0#* }" ]; then
+      echo "${G}OK${N}  antes ${s0/ //}  depois ${s1/ //}"; ok=$((ok+1))
+      [ "${KEEP:-}" = 1 ] || do_reset "$d" quiet
+    else
+      echo "${R}FALHOU${N}  antes ${s0/ //}  depois ${s1/ //}  (log: $log)"; bad=$((bad+1))
+    fi
+  done
+  echo "selftest: $ok ok, $bad com problema"
+  [ $bad -eq 0 ]
+}
+
+cmd_history() {
+  [ -f "$STATE_DIR/history.log" ] || { echo "Nenhum simulado ainda."; return; }
+  cat "$STATE_DIR/history.log"
+}
+
+# ------------------------------------------------------------------ main
+kubectl version --request-timeout=5s >/dev/null 2>&1 || \
+  [[ "${1:-}" =~ ^(list|solution|help|-h|--help|history|)$ ]] || \
+  die "Cluster inacessível. O k3s está rodando? (sudo systemctl status k3s)"
+
+case "${1:-}" in
+  list) cmd_list ;;
+  start) cmd_start "${2:-}" ;;
+  task) show_task "$(resolve "${2:-}")" ;;
+  check) cmd_check "${2:-}" ;;
+  solution) cmd_solution "${2:-}" ;;
+  reset) cmd_reset "${2:-}" ;;
+  reset-all) cmd_reset_all ;;
+  exam) shift; cmd_exam "$@" ;;
+  timer) cmd_timer ;;
+  grade) cmd_grade ;;
+  history) cmd_history ;;
+  selftest) shift; cmd_selftest "$@" ;;
+  ""|help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

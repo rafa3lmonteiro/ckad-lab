@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+. "$LAB_ROOT/lib/common.sh"
+D="deploy/$APP"
+ck "deployment.yaml usa apps/v1" grep -Eq '^apiVersion: *apps/v1' "$COURSE/deployment.yaml"
+ck "Deployment $APP existe em $NS" kubectl -n "$NS" get "$D"
+ck "deployment.yaml mantém replicas: $REPL" grep -Eq "^  replicas: *$REPL *$" "$COURSE/deployment.yaml"
+ckeq "selector.matchLabels = labels do template" "$APP/$TIER" "$(jp "$NS" "$D" '{.spec.selector.matchLabels.app}/{.spec.selector.matchLabels.tier}')"
+ckeq "labels do template mantidos" "$APP/$TIER" "$(jp "$NS" "$D" '{.spec.template.metadata.labels.app}/{.spec.template.metadata.labels.tier}')"
+ckeq "strategy maxSurge/maxUnavailable" "$SURGE/$UNAVAIL" "$(jp "$NS" "$D" '{.spec.strategy.rollingUpdate.maxSurge}/{.spec.strategy.rollingUpdate.maxUnavailable}')"
+ckeq "container: nome e imagem" "$APP nginx:1-alpine" "$(jp "$NS" "$D" '{.spec.template.spec.containers[0].name} {.spec.template.spec.containers[0].image}')"
+ckqty "requests.cpu mantido" "$CPU_REQ" "$(jp "$NS" "$D" '{.spec.template.spec.containers[0].resources.requests.cpu}')"
+ckqty "requests.memory mantido" "$MEM_REQ" "$(jp "$NS" "$D" '{.spec.template.spec.containers[0].resources.requests.memory}')"
+ck "Deployment pronto" kubectl -n "$NS" rollout status "$D" --timeout=5s
+H="hpa/$APP"
+ck "hpa.yaml usa autoscaling/v2" grep -Eq '^apiVersion: *autoscaling/v2 *$' "$COURSE/hpa.yaml"
+ck "HPA $APP existe" kubectl -n "$NS" get "$H"
+ckeq "HPA aponta para Deployment apps/v1 $APP" "apps/v1/Deployment/$APP" "$(jp "$NS" "$H" '{.spec.scaleTargetRef.apiVersion}/{.spec.scaleTargetRef.kind}/{.spec.scaleTargetRef.name}')"
+ckeq "minReplicas/maxReplicas" "$HPA_MIN/$HPA_MAX" "$(jp "$NS" "$H" '{.spec.minReplicas}/{.spec.maxReplicas}')"
+ckeq "métrica cpu $CPU_UTIL%" "Utilization/$CPU_UTIL" "$(jp "$NS" "$H" '{.spec.metrics[?(@.resource.name=="cpu")].resource.target.type}/{.spec.metrics[?(@.resource.name=="cpu")].resource.target.averageUtilization}')"
+ckeq "métrica memory $MEM_UTIL%" "Utilization/$MEM_UTIL" "$(jp "$NS" "$H" '{.spec.metrics[?(@.resource.name=="memory")].resource.target.type}/{.spec.metrics[?(@.resource.name=="memory")].resource.target.averageUtilization}')"
+finish

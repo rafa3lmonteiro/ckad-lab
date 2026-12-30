@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+. "$LAB_ROOT/lib/common.sh"
+R="cronjob/$CJ"
+ck "CronJob $CJ existe" kubectl -n "$NS" get "$R"
+ckeq "schedule" "$SCHEDULE" "$(jp "$NS" "$R" '{.spec.schedule}')"
+ckeq "completions" "$COMPLETIONS" "$(jp "$NS" "$R" '{.spec.jobTemplate.spec.completions}')"
+ckeq "parallelism" "$PARALLELISM" "$(jp "$NS" "$R" '{.spec.jobTemplate.spec.parallelism}')"
+ckeq "backoffLimit" "$BACKOFF" "$(jp "$NS" "$R" '{.spec.jobTemplate.spec.backoffLimit}')"
+ckeq "activeDeadlineSeconds do Job" "$DEADLINE" "$(jp "$NS" "$R" '{.spec.jobTemplate.spec.activeDeadlineSeconds}')"
+P='{.spec.jobTemplate.spec.template.spec'
+ckeq "nome do container" "$CNAME" "$(jp "$NS" "$R" "$P.containers[0].name}")"
+ckeq "imagem" "busybox:1" "$(jp "$NS" "$R" "$P.containers[0].image}")"
+ckeq "Pod securityContext.runAsUser" "$UID_" "$(jp "$NS" "$R" "$P.securityContext.runAsUser}")"
+ckeq "Pod securityContext.runAsNonRoot" "true" "$(jp "$NS" "$R" "$P.securityContext.runAsNonRoot}")"
+ckeq "container allowPrivilegeEscalation" "false" "$(jp "$NS" "$R" "$P.containers[0].securityContext.allowPrivilegeEscalation}")"
+ckeq "container readOnlyRootFilesystem" "true" "$(jp "$NS" "$R" "$P.containers[0].securityContext.readOnlyRootFilesystem}")"
+owner="$(jp "$NS" "job/$JOB" '{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}')"
+ckeq "Job $JOB criado a partir do CronJob" "CronJob/$CJ" "$owner"
+ckeq "Job $JOB concluiu $COMPLETIONS Pods com sucesso" "$COMPLETIONS" "$(jp "$NS" "job/$JOB" '{.status.succeeded}')"
+ck "/opt/course/$NN/job.log contém a saída do Pod" grep -qx "$TOKEN" "$COURSE/job.log"
+finish
