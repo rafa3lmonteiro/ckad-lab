@@ -68,7 +68,7 @@ render() { # render <arquivo> -> stdout, substituindo só as variáveis do estad
   if [ -f "$STATE_FILE" ]; then
     vars=$(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/$\1/p' "$STATE_FILE" | tr '\n' ' ')
     # shellcheck disable=SC1090
-    ( set -a; . "$STATE_FILE"; envsubst "$vars" <"$1" )
+    ( set -a; . "$STATE_FILE"; envsubst "$vars \$NN \$COURSE" <"$1" ) 
   else
     cat "$1"
   fi
